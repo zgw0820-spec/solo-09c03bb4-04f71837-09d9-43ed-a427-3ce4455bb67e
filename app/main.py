@@ -51,6 +51,10 @@ class MountState:
         self.mounted: str | None = None  # 当前挂载在挂载点上的卷号
         self.generation: int = 0  # 每次挂载/换卷/卸载递增，上传提交前据此复核
         self.active_uploads: int = 0
+        # 每次构建 /api/snapshot 时在锁内递增。快照序号与快照内容在同一把锁内
+        # 捕获，前端据此丢弃迟到的旧响应，避免旧结果覆盖新结果。
+        self.snapshot_seq: int = 0
+        self.boot_id: str = uuid.uuid4().hex  # 进程重启后序号归零，前端凭此重置
 
 
 state = MountState()
@@ -142,18 +146,54 @@ def volume_snapshot() -> dict:
             }
         )
     return {
+        "boot_id": state.boot_id,
         "mounted": state.mounted,
         "generation": state.generation,
         "active_uploads": state.active_uploads,
+        "mountpoint": str(MOUNTPOINT),
         "mountpoint_entries": list_dir_names(MOUNTPOINT),
         "mountpoint_empty": not any(MOUNTPOINT.iterdir()) if MOUNTPOINT.is_dir() else True,
         "volumes": volumes,
     }
 
 
+def read_artifacts(volume_id: str | None) -> list[dict]:
+    """读取某卷的已发布制品；未挂卷返回空列表。列表与下载都隐藏临时文件。"""
+    if volume_id is None:
+        return []
+    pdir = packages_dir(volume_id)
+    artifacts = []
+    for p in sorted(pdir.iterdir()) if pdir.is_dir() else []:
+        if not p.is_file() or p.name.startswith(STAGING_PREFIX):
+            continue  # 未发布的临时文件对外不可见，旧包保持可下载
+        st = p.stat()
+        artifacts.append({"filename": p.name, "size": st.st_size, "mtime": int(st.st_mtime)})
+    return artifacts
+
+
+def build_snapshot_locked() -> dict:
+    """锁内构建一次快照：卷号、挂载代号、制品行来自同一次挂载取样。"""
+    state.snapshot_seq += 1
+    snap = volume_snapshot()
+    snap["snapshot_seq"] = state.snapshot_seq
+    snap["artifacts_mounted"] = snap["mounted"]
+    snap["artifacts"] = read_artifacts(snap["mounted"])
+    return snap
+
+
 @app.get("/api/status")
 async def get_status() -> dict:
     return volume_snapshot()
+
+
+@app.get("/api/snapshot")
+async def get_snapshot() -> dict:
+    """发布页刷新用的原子快照：mounted / generation / artifacts 一定对应。
+
+    前端只认 snapshot_seq 更大的响应；迟到的旧响应（哪怕先发出后到达）一律丢弃。
+    """
+    async with state.lock:
+        return build_snapshot_locked()
 
 
 @app.get("/api/mountpoint")
@@ -226,24 +266,40 @@ async def swap_volume(payload: dict) -> dict:
 async def list_artifacts() -> dict:
     async with state.lock:
         mounted = state.mounted
-        if mounted is None:
-            return {"mounted": None, "generation": state.generation, "artifacts": []}
-        pdir = packages_dir(mounted)
-    artifacts = []
-    for p in sorted(pdir.iterdir()) if pdir.is_dir() else []:
-        if not p.is_file() or p.name.startswith(STAGING_PREFIX):
-            continue  # 未发布的临时文件对外不可见，旧包保持可下载
-        st = p.stat()
-        artifacts.append({"filename": p.name, "size": st.st_size, "mtime": int(st.st_mtime)})
-    return {"mounted": mounted, "generation": state.generation, "artifacts": artifacts}
+        generation = state.generation
+        artifacts = read_artifacts(mounted)
+    return {
+        "mounted": mounted,
+        "generation": generation,
+        "artifacts_mounted": mounted,
+        "artifacts": artifacts,
+    }
 
 
 @app.get("/api/artifacts/download/{filename}")
-async def download_artifact(filename: str):
+async def download_artifact(filename: str, volume_id: str | None = None,
+                            generation: int | None = None):
+    """下载当前挂载卷上的制品。
+
+    原有直连 API（不带参数）继续按“当前挂载卷”供包，行为不变。
+    发布页的制品行会带上行所属的 volume_id / generation：若该行已不再是
+    当前挂载（换卷、脱挂、或换回原卷后 generation 已变），返回 409 并要求刷新，
+    绝不把新卷的同名包当成旧行来发。
+    """
     validate_filename(filename)
     async with state.lock:
         if state.mounted is None:
             raise HTTPException(status_code=409, detail="当前未挂卷，拒绝读取")
+        if volume_id is not None and volume_id != state.mounted:
+            raise HTTPException(
+                status_code=409,
+                detail=f"该制品行属于卷 {volume_id}，当前挂载 {state.mounted}，请刷新页面",
+            )
+        if generation is not None and generation != state.generation:
+            raise HTTPException(
+                status_code=409,
+                detail=f"该制品行属于 generation {generation}，当前为 {state.generation}，请刷新页面",
+            )
         target = packages_dir(state.mounted) / filename
         if not target.is_file() or target.name.startswith(STAGING_PREFIX):
             raise HTTPException(status_code=404, detail="制品不存在")
@@ -337,19 +393,23 @@ async def upload_artifact(request: Request, volume_id: str, filename: str):
         )
     except RollbackError as exc:
         raise HTTPException(status_code=409, detail=f"上传已回滚：{exc}")
+    except BaseException:
+        # 客户端断连 / 超限等异常同样需要清理临时文件，然后原样抛出。
+        raise
     finally:
         if fh is not None:
             try:
                 await run_in_threadpool(fh.close)
             except OSError:
                 pass
-        if not published:
+        # 只要没发布成功，临时文件一律删除；发布成功后临时文件已被 os.replace 移走，
+        # 此时 tmp_path 恰好等于正式路径，绝不能删（否则会删掉已发布的正式包）。
+        if not published and tmp_path.exists():
             def _cleanup() -> None:
                 try:
                     tmp_path.unlink(missing_ok=True)
                 except OSError:
                     pass
-
             await run_in_threadpool(_cleanup)
         async with state.lock:
             state.active_uploads -= 1

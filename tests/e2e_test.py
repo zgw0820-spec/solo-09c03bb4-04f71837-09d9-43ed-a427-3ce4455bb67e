@@ -302,6 +302,97 @@ def main() -> int:
         r = request("POST", "/api/mount", {"volume_id": "vol-2"}, want_status=200)[1]
         check("T8 同卷重复挂载幂等、generation 不变", r["changed"] is False)
 
+        # T10 两卷各一份同名不同内容的包：快照原子一致、旧行下载被拒、直连 API 不变
+        #     这条正是故障场景：值班员换卷后点原列表的下载按钮拿到了新卷的包。
+        request("POST", "/api/swap", {"volume_id": "vol-1"}, want_status=200)
+        same_name = "release.tgz"
+        vol1_bytes = payload(2 * 1024 * 1024)
+        request("POST", f"/api/artifacts/upload?volume_id=vol-1&filename={same_name}",
+                raw=vol1_bytes, headers={"Content-Type": "application/octet-stream"}, want_status=200)
+        request("POST", "/api/swap", {"volume_id": "vol-2"}, want_status=200)
+        vol2_bytes = bytes(reversed(payload(2 * 1024 * 1024)))  # 同名不同内容
+        request("POST", f"/api/artifacts/upload?volume_id=vol-2&filename={same_name}",
+                raw=vol2_bytes, headers={"Content-Type": "application/octet-stream"}, want_status=200)
+        check("T10 两卷同名包内容确实不同", sha256(vol1_bytes) != sha256(vol2_bytes))
+
+        snap = request("GET", "/api/snapshot", want_status=200)[1]
+        check("T10 快照带 snapshot_seq / boot_id", isinstance(snap.get("snapshot_seq"), int)
+              and bool(snap.get("boot_id")), str({k: snap.get(k) for k in ("snapshot_seq", "boot_id")}))
+        check("T10 快照的卷号、代号、制品行来自同一次挂载",
+              snap["mounted"] == "vol-2" and snap["artifacts_mounted"] == "vol-2"
+              and same_name in {a["filename"] for a in snap["artifacts"]}, str(snap))
+        s2 = request("GET", "/api/snapshot", want_status=200)[1]
+        check("T10 快照序号单调递增", s2["snapshot_seq"] > snap["snapshot_seq"], "")
+
+        # 页面在 vol-1 时拿到的“行”快照（volume=vol-1, generation=G1, 文件同名）
+        request("POST", "/api/swap", {"volume_id": "vol-1"}, want_status=200)
+        row = request("GET", "/api/snapshot", want_status=200)[1]
+        old_row = {"volume_id": row["artifacts_mounted"], "generation": row["generation"], "filename": same_name}
+        check("T10 旧行快照属于 vol-1", old_row["volume_id"] == "vol-1", str(old_row))
+        # 值班员在另一标签页换到 vol-2
+        request("POST", "/api/swap", {"volume_id": "vol-2"}, want_status=200)
+
+        status, body = request(
+            "GET",
+            f"/api/artifacts/download/{same_name}?volume_id={old_row['volume_id']}"
+            f"&generation={old_row['generation']}")
+        check("T10 换卷后点旧行 -> 409 只提示刷新，不发送包",
+              status == 409 and not isinstance(body, bytes), str(body))
+        # 原有直连 API（不带卷号/代号）继续按当前卷供包
+        status, got = request("GET", f"/api/artifacts/download/{same_name}", want_status=200)
+        check("T10 直连下载 API 仍按当前卷供包（vol-2 内容）",
+              isinstance(got, bytes) and sha256(got) == sha256(vol2_bytes))
+
+        # 脱挂后点旧行 -> 409；重新挂回原卷 -> 代号已变，旧行仍旧 409、不发包
+        request("POST", "/api/unmount", want_status=200)
+        status, _ = request("GET", f"/api/artifacts/download/{same_name}"
+                            f"?volume_id={old_row['volume_id']}&generation={old_row['generation']}")
+        check("T10 脱挂后点旧行 -> 409", status == 409)
+        request("POST", "/api/mount", {"volume_id": "vol-1"}, want_status=200)
+        status, body = request("GET", f"/api/artifacts/download/{same_name}"
+                               f"?volume_id={old_row['volume_id']}&generation={old_row['generation']}")
+        check("T10 重新挂回原卷后旧行仍 -> 409（代号已变）", status == 409, str(body))
+        # 新快照的行可以正常下载原卷的包
+        row2 = request("GET", "/api/snapshot", want_status=200)[1]
+        status, got = request("GET", f"/api/artifacts/download/{same_name}"
+                              f"?volume_id={row2['artifacts_mounted']}&generation={row2['generation']}",
+                              want_status=200)
+        check("T10 刷新后新行下载到原卷内容", sha256(got) == sha256(vol1_bytes))
+
+        # 换卷不比在途下载慢：已开始的下载继续传完原包
+        request("POST", "/api/swap", {"volume_id": "vol-2"}, want_status=200)
+
+        def dw():
+            holder["dl"] = request("GET", f"/api/artifacts/download/{same_name}")
+
+        holder = {}
+        tdl = threading.Thread(target=dw)
+        tdl.start()
+        time.sleep(0.2)  # 让下载先开始，此时服务端已把文件句柄打开
+        request("POST", "/api/swap", {"volume_id": "vol-1"}, want_status=200)
+        tdl.join()
+        status, body = holder.get("dl", (None, b""))
+        check("T10 换卷不打断在途下载", status == 200, str(body)[:200])
+        check("T10 在途下载继续传完原包（vol-2 内容）",
+              isinstance(body, bytes) and sha256(body) == sha256(vol2_bytes))
+
+        # 刷新交错：并发快照响应只应让 seq 更大的生效（前端规则），这里验证服务端序号单调
+        seqs = []
+        lock = threading.Lock()
+
+        def snap_worker():
+            v = request("GET", "/api/snapshot")[1]["snapshot_seq"]
+            with lock:
+                seqs.append(v)
+
+        threads = [threading.Thread(target=snap_worker) for _ in range(12)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        check("T10 并发快照序号互不重复", len(set(seqs)) == len(seqs), str(sorted(seqs)))
+        check("T10 并发快照序号总体递增", max(seqs) - min(seqs) >= 11, str(sorted(seqs)))
+
         # T9 最终全面核对挂载点
         check("T9 全程挂载点目录为空（系统盘安全）", request("GET", "/api/mountpoint")[1]["empty"] is True)
 
